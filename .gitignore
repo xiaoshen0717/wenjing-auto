@@ -1,0 +1,32 @@
+# 运行期数据与构建产物，一律不进仓库
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller
+build/
+build_dbg/
+dist/
+*.spec
+
+# 本地账号与日志（**绝对不要提交**：里面是别人登录态的等价物 cookie）
+accounts.json
+config.json
+data/
+logs/
+tmp/
+*.log
+*.jsonl
+
+# 本机调试产物
+_probe*.py
+_wv_*.py
+wj_gui_probe.txt
+
+# 编辑器 / 虚拟环境
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
