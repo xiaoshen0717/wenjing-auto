@@ -511,6 +511,60 @@ def main():
             finally:
                 pl.close()
 
+        print("\n[16] 切换账号后的学校上下文（不能串用上一个账号的机构码）")
+        st2 = client.store
+        # 故意在 config.json 里写一个错的机构码：新账号没补齐档案时若取到它，就是"切号读不到课程"
+        cfg_path = os.path.join(home, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"partnercode": "999999", "course_id": 1}, fh)
+
+        a1 = st2.add("学校A", cookie_for("mock-valid-token-0001"), use=True)
+        a2 = st2.add("学校B", cookie_for("mock-valid-token-0002"), use=True)
+
+        ctx1 = client.school_ctx(a1)
+        check("切号后按接口取机构码", ctx1["partnercode"] == "10000001",
+              str(ctx1))
+        check("机构码来源标记为 api", ctx1["source"] == "api", str(ctx1))
+        check("切号后学校 id 来自接口",
+              ctx1["school_id"] == "8888", str(ctx1))
+
+        ctx2 = client.school_ctx(a2)
+        check("第二个账号也是自己的机构码",
+              ctx2["partnercode"] == "10000001", str(ctx2))
+        check("不会串用 config 里的错机构码",
+              ctx2["partnercode"] != "999999", str(ctx2))
+
+        # 接口取不到时（失效账号）要退回档案，而不是 quiet 地错到底
+        bad = st2.add("失效账号", cookie_for("bad-token-xxxx"), use=False)
+        st2.set_login_meta(bad, school_id="7777", partnercode="P777")
+        ctx3 = client.school_ctx(bad)
+        check("接口失败退回账号档案",
+              ctx3["partnercode"] == "P777" and ctx3["source"] == "account",
+              str(ctx3))
+
+        print("\n[17] 状态语义：业务错误 ≠ 登录失效")
+        acc = st2.add("状态语义", cookie_for("mock-valid-token-0001"), use=True)
+        st2.set_login_meta(acc, school_id="8888", partnercode="10000001")
+        r0 = client.verify(acc)
+        check("正常账号校验通过", r0["ok"] is True and r0["code"] == 0, str(r0))
+
+        client.call("/__mock__/fail_userinfo", {"on": True}, note="打开 user/info 失败开关")
+        r1 = client.verify(acc)
+        check("非 401 业务错误返回失败", r1["ok"] is False and r1["code"] == 422,
+              str(r1))
+        st1 = next(a["status"] for a in st2.all() if a["id"] == acc)
+        check("状态是异常而不是已失效", st1 == "error", st1)
+
+        client.call("/__mock__/fail_userinfo", {"on": False}, note="关闭 user/info 失败开关")
+        r2 = client.verify(acc)
+        check("开关关掉后恢复有效", r2["ok"] is True, str(r2))
+
+        expired = st2.add("过期态", cookie_for("bad-token-yyyy"), use=False)
+        r3 = client.verify(expired)
+        check("401 才算已失效", r3["ok"] is False and r3["code"] == 401, str(r3))
+        st3 = next(a["status"] for a in st2.all() if a["id"] == expired)
+        check("401 后状态为 invalid", st3 == "invalid", st3)
+
     finally:
         httpd.shutdown()
 

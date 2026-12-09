@@ -11,7 +11,7 @@ wj_core.py —— 文旌课堂工具的核心层
 本模块不含任何界面，CLI（wj_app.py）和 Web 面板（wj_web.py）都只调它。
 零第三方依赖：仅用标准库。
 
-复用自 wenjing_auto.py 的：
+复用自最早那版单文件 CLI（legacy/wenjing_auto.py）的：
     - token_from_cookie 的解析口径（think:{...} → token.access_token）
     - api_call 的请求头组合（Guard: user / Client-Type: pc / Bearer）
     - retries=3、401 判定、信封 {code, message, msg, data}
@@ -78,29 +78,80 @@ def resolve_home():
         return os.path.abspath(env)          # 明确指定就照办，不再兜底
 
     legacy = os.path.join(os.path.expanduser("~"), ".wenjing-auto")
+    exe_data = (os.path.join(os.path.dirname(sys.executable), "data")
+                if getattr(sys, "frozen", False) else None)
     cands = []
     la = os.environ.get("LOCALAPPDATA")
     if la:
         cands.append(os.path.join(la, "WenjingAuto"))
     cands.append(legacy)
-    if getattr(sys, "frozen", False):
-        cands.append(os.path.join(os.path.dirname(sys.executable), "data"))
+    if exe_data:
+        cands.append(exe_data)
     import tempfile
     cands.append(os.path.join(tempfile.gettempdir(), "WenjingAuto"))
 
+    # 旧数据可能在别的候选目录里（换版本、清过 dist、以前装在 exe 旁边）：
+    # 挑第一个有 accounts.json 的当来源，搬到新位置，避免"更新一次账号就没了"。
+    sources = [p for p in [legacy, exe_data,
+                           os.path.join(la, "WenjingAuto") if la else None,
+                           os.path.join(tempfile.gettempdir(), "WenjingAuto")]
+               if p]
+
     for c in cands:
         if _writable_dir(c):
-            # 旧版数据在 ~\.wenjing-auto，新位置还没有账号文件时一次性搬过来
-            if c != legacy:
-                try:
-                    src = os.path.join(legacy, "accounts.json")
-                    dst = os.path.join(c, "accounts.json")
-                    if os.path.exists(src) and not os.path.exists(dst):
-                        shutil.copy2(src, dst)
-                except OSError:
-                    pass
+            dst = os.path.join(c, "accounts.json")
+            _merge_accounts(dst, sources, exclude=os.path.abspath(c))
             return c
     return cands[0]
+
+
+def _read_accounts(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict) and isinstance(obj.get("accounts"), list):
+            return obj
+    except Exception:
+        pass
+    return None
+
+
+def _merge_accounts(dst_path, sources, exclude=None):
+    """把各候选目录里的账号并进 dst —— 只增不减，按 id+别名去重。
+
+    以前是"目标没有文件才复制"，两个目录各有一半账号时会丢一半；现在每次都并。
+    """
+    base = _read_accounts(dst_path) or {"version": 1, "current": None, "accounts": []}
+    have_ids = {a.get("id") for a in base["accounts"]}
+    have_alias = {a.get("alias") for a in base["accounts"]}
+    changed = False
+    for src_dir in sources:
+        src_dir = os.path.abspath(src_dir) if src_dir else None
+        if not src_dir or (exclude and src_dir == exclude):
+            continue
+        src = _read_accounts(os.path.join(src_dir, "accounts.json"))
+        if not src:
+            continue
+        for a in src["accounts"]:
+            aid, al = a.get("id"), a.get("alias")
+            if aid in have_ids or (al and al in have_alias):
+                continue
+            base["accounts"].append(a)
+            have_ids.add(aid)
+            if al:
+                have_alias.add(al)
+            changed = True
+        if not base.get("current") and src.get("current"):
+            base["current"] = src["current"]
+            changed = True
+    if changed:
+        try:
+            tmp = dst_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(base, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, dst_path)
+        except OSError:
+            pass
 
 
 DEFAULT_HOME = resolve_home()
@@ -244,6 +295,7 @@ class Logger:
         self.keep_days = keep_days
         self._file_error = None
         self._lock = threading.Lock()      # 多线程并发上报时保护日志文件与终端输出
+        self.sink = None                   # 界面上挂的回调：每条日志实时推给 GUI（按账号分组）
         self._ensure_dir()
         self._prune()
 
@@ -300,6 +352,11 @@ class Logger:
         if self.console:
             with self._lock:
                 self._print(now, level, event, account, fields)
+        if self.sink is not None:
+            try:
+                self.sink(dict(rec))
+            except Exception:
+                pass
         if self._file_error:
             return
 
@@ -840,6 +897,55 @@ REAL_JITTER = _envf("WJ_REAL_JITTER", 0.15)      # 间隔上下浮动 ±15%，�
 REAL_PAUSE = _envf("WJ_REAL_PAUSE", 0.02)        # 每步 2% 概率“走神”停一会儿
 
 
+def _norm_courses(resp):
+    """
+    统一 /school/userCourse/index 的返回形状。
+
+    真站：data = {total, per_page, current_page, last_page, data:[{id, content_id,
+          code, course, startdate, enddate, ...}]}（分页器套一层，course_id 是 id，
+          标题在 course 字段）
+    mock：data = [{course_id, course_title}]
+    统一成：{"data": [{"course_id", "course_title", "code", "startdate", "enddate"}],
+             "total": N}
+    """
+    if isinstance(resp, str):
+        try:
+            resp = json.loads(resp)
+        except ValueError:
+            return {"data": [], "total": 0}
+    if isinstance(resp, list):
+        items, total = resp, len(resp)
+    elif isinstance(resp, dict):
+        inner = resp.get("data")
+        if isinstance(inner, dict):                      # 分页器
+            items = inner.get("data") or []
+            total = inner.get("total") or len(items)
+        elif isinstance(inner, list):
+            items, total = inner, resp.get("total") or len(inner)
+        else:
+            items, total = [], 0
+    else:
+        items, total = [], 0
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cid = it.get("course_id") or it.get("id")
+        title = (it.get("course_title") or it.get("course") or it.get("title")
+                 or it.get("name") or "")
+        if not cid:
+            continue
+        out.append({
+            "course_id": cid,
+            "course_title": str(title).strip(),
+            "code": it.get("code") or "",
+            "content_id": it.get("content_id"),
+            "startdate": it.get("startdate") or "",
+            "enddate": it.get("enddate") or "",
+        })
+    return {"data": out, "total": int(total or len(out))}
+
+
 def pace_real(record, lengths, studytime=0, step=None, jitter=None, pause=None,
               stop=None, on_step=None, sleep=None, rand=None):
     """
@@ -897,9 +1003,10 @@ class ApiClient:
     """
 
     RETRY_CODES = (206, 500, 502, 503, 504)
+    NET_RETRIES = 3          # 网络类错误只快速试 3 次，之后进冷却（猛重试会延长封禁）
 
     def __init__(self, store, logger, api_base=None, origin=None,
-                 retries=3, timeout=25, sleep_base=0.8):
+                 retries=3, timeout=15, sleep_base=0.8):
         self.store = store
         self.log = logger
         self.api_base = (api_base or API_BASE).rstrip("/")
@@ -908,6 +1015,10 @@ class ApiClient:
         self.timeout = timeout
         self.sleep_base = sleep_base
         self._relogin_lock = threading.Lock()   # 并发上报时串行自动重登
+        self._net_fail_at = 0.0                 # 上次网络被重置的时间
+        self.net_cooldown = 60.0                # 冷却期内不再发请求（真站按频率重置 TLS）
+        self._ctx_cache = {}                    # 账号 -> (ts, ctx)，减少 user/info 次数
+        self.ctx_ttl = 600.0
 
     # ---- 单次请求 ----
     def _once(self, method, url, body, token, pid=None):
@@ -1013,6 +1124,10 @@ class ApiClient:
         account_ref: None 表示当前账号，也可传 id/别名/序号
         返回 data 字段；失败抛 AuthExpired / ApiError / NetworkError
         """
+        gap = self.net_cooldown - (time.time() - self._net_fail_at)
+        if gap > 0:
+            raise NetworkError(
+                "刚才连接被平台重置过（请求太频繁），请等 %d 秒再试" % int(gap + 0.5))
         rec, _, token = self.store.get(account_ref, with_secret=True)
         acc_id, alias = rec["id"], rec.get("alias") or ""
         # Pid 头（学校 id）：白名单接口不加，其余接口从账号档案里取；
@@ -1021,11 +1136,21 @@ class ApiClient:
         pid = None
         if base_path not in _NO_PID_PATHS:
             pid = (rec.get("login") or {}).get("school_id") or ""
+            checked = False
             if not pid:
                 try:
-                    pid = self.resolve_school(acc_id).get("school_id") or ""
+                    info = self.resolve_school(acc_id) or {}
+                    pid = info.get("school_id") or ""
+                    checked = bool(info.get("checked"))
                 except Exception:
                     pid = ""
+            if not pid and checked:
+                # user/info 明确返回 partner 为空 = 没绑定学校，平台直接 422。
+                # 与其让它发 N 次注定失败的请求，不如一次说清楚。
+                raise ApiError(
+                    "账号「%s」没有绑定学校（接口返回的 partner 为空，Pid 拿不到）。"
+                    "文旌的课程/进度接口都要求学校 id，请先在网页里绑定学校或加入班级，"
+                    "再回来点「校验」。" % (alias or acc_id), code=422, path=path)
         method = "POST" if payload is not None else "GET"
         body = (json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 if payload is not None else None)
@@ -1087,11 +1212,13 @@ class ApiClient:
                 self.log.warn("接口调用", account=acc_id, method=method, path=path,
                               params=safe_params, code="NETERR",
                               elapsed_ms=cost, attempt=attempt, note=last_err[:120])
-                if attempt < self.retries:
-                    time.sleep(self.sleep_base * attempt)
+                if attempt < max(self.retries, self.NET_RETRIES):
+                    # 真站 TLS 偶发 reset（SSL: UNEXPECTED_EOF）：轻退避，别猛敲
+                    time.sleep(min(4.0, self.sleep_base * (1.6 ** (attempt - 1))))
                     self.log.warn("重试", account=acc_id, path=path,
                                   attempt=attempt, note=last_err[:80])
                     continue
+                self._net_fail_at = time.time()
                 raise NetworkError(
                     "接口 %s 网络失败（重试 %d 次仍不通）：%s"
                     % (path, self.retries, last_err))
@@ -1132,7 +1259,8 @@ class ApiClient:
                                           partnercode=partnercode)
             except WJError:
                 pass
-        return {"school_id": str(school_id), "partnercode": str(partnercode)}
+        return {"school_id": str(school_id), "partnercode": str(partnercode),
+                "checked": True}
 
     def verify(self, account_ref=None):
         """
@@ -1142,16 +1270,53 @@ class ApiClient:
         """
         rec, _, _ = self.store.get(account_ref)
         try:
-            self.call(USER_INFO_PATH, None, account_ref=rec["id"], note="校验账号")
+            # 必须走 user_info()：它是 POST {}，用 GET 会被后端判成「用户不存在！」
+            info = self.user_info(rec["id"]) or {}
             self.store.mark_status(rec["id"], "ok", 0)
+            pu = info.get("partnerUser") or {}
+            bound = ((pu.get("partner") or {}).get("id")
+                     or (info.get("user") or {}).get("partner_id"))
+            if not bound:
+                return {"ok": True, "code": 0,
+                        "msg": "有效，但该账号没绑定学校（读不到课程、也上报不了进度）"}
             return {"ok": True, "code": 0, "msg": "有效"}
         except AuthExpired as e:
-            return {"ok": False, "code": 401, "msg": str(e)}
+            self.store.mark_status(rec["id"], "invalid", 401)
+            msg = "登录态已过期"
+            if self.store.credentials(rec["id"])[0]:
+                msg += "，自动重登也没成功（密码改过？或该账号需要短信/验证码）"
+            else:
+                msg += "（这个账号没存密码，只能重新贴 Cookie 或改账号密码登录）"
+            return {"ok": False, "code": 401, "msg": msg}
         except ApiError as e:
-            self.store.mark_status(rec["id"], "invalid", e.code)
-            return {"ok": False, "code": e.code,
-                    "msg": "校验失败：接口 code=%s msg=%s"
-                           % (e.code, (e.args[0] if e.args else "")[:60])}
+            # 非 401 的业务错误（参数 / 权限 / 学校 id 之类）**不能**当成"登录失效"：
+            # 先强制重登一次刷新 token 再判；仍失败只标"异常"，保留登录态。
+            if self.relogin(rec["id"]):
+                try:
+                    self.call(USER_INFO_PATH, None, account_ref=rec["id"],
+                              note="校验账号(重登后)")
+                    self.store.mark_status(rec["id"], "ok", 0)
+                    return {"ok": True, "code": 0, "msg": "有效"}
+                except AuthExpired:
+                    self.store.mark_status(rec["id"], "invalid", 401)
+                    return {"ok": False, "code": 401,
+                            "msg": "重登成功但接口仍拒绝（登录态异常）"}
+                except ApiError:
+                    pass
+                except NetworkError:
+                    pass
+            code = getattr(e, "code", None)
+            raw = (e.args[0] if e.args else "")
+            # 真实后端对无效 token 常返回 code=1「用户不存在！」（不是 401）——
+            # 这种和 401 等价，属于登录态无效，标失效并说清原因。
+            if code == 1 and ("用户不存在" in raw or "登录" in raw or "token" in raw.lower()):
+                self.store.mark_status(rec["id"], "invalid", code)
+                return {"ok": False, "code": code,
+                        "msg": "登录态无效（%s），自动重登也没成功" % raw[:40]}
+            self.store.mark_status(rec["id"], "error", code)
+            return {"ok": False, "code": code,
+                    "msg": "校验未通过（登录态没动）：code=%s msg=%s"
+                           % (code, raw[:60])}
         except NetworkError as e:
             return {"ok": False, "code": None, "msg": short_reason(e)}
 
@@ -1162,6 +1327,60 @@ class ApiClient:
                 return int(json.load(fh).get("course_id", 1))
         except Exception:
             return 1
+
+    def cfg_partnercode(self):
+        """config.json 里的机构码（老版本手填用，仅作最后兜底）。"""
+        try:
+            with open(os.path.join(self.store.home, "config.json"),
+                      "r", encoding="utf-8") as fh:
+                return str(json.load(fh).get("partnercode") or "").strip()
+        except Exception:
+            return ""
+
+    def school_ctx(self, account_ref=None):
+        """
+        当前账号的学校上下文，按可信度取值：
+          1) /school/user/info 现取（并回写档案）—— 换账号后靠这一步，避免用上一个账号的机构码
+          2) 账号档案里的 login.school_id / login.partnercode
+          3) config.json 里的 partnercode（只在 1、2 都拿不到时兜底）
+        返回 {"school_id", "partnercode", "source"}，source ∈ api/account/config/""。
+        """
+        if account_ref is None:
+            account_ref = self.store.current_id()
+        key = str(account_ref or "")
+        hit = self._ctx_cache.get(key)
+        if hit and (time.time() - hit[0]) < self.ctx_ttl:
+            return dict(hit[1])
+        info = {}
+        try:
+            info = self.resolve_school(account_ref) or {}
+        except WJError:
+            info = {}
+        school_id = str(info.get("school_id") or "")
+        partner = str(info.get("partnercode") or "").strip()
+        source = "api" if (school_id or partner) else ""
+
+        rec = {}
+        if account_ref:
+            try:
+                rec, _, _ = self.store.get(account_ref)
+            except WJError:
+                rec = {}
+        login = rec.get("login") or {}
+        if not school_id:
+            school_id = str(login.get("school_id") or "")
+        if not partner:
+            partner = str(login.get("partnercode") or "").strip()
+            if partner:
+                source = "account"
+        if not partner:
+            partner = self.cfg_partnercode()
+            if partner:
+                source = "config"
+        ctx = {"school_id": school_id, "partnercode": partner, "source": source}
+        if source in ("api", "account"):
+            self._ctx_cache[key] = (time.time(), dict(ctx))
+        return ctx
 
     def course_list(self, partnercode=None, keyword="", status="-1",
                     page=1, limit=200, account_ref=None):
@@ -1176,7 +1395,8 @@ class ApiClient:
                 partnercode = ""
         if partnercode:
             body["partnercode"] = partnercode
-        return self.call(LOGIN_COURSE_LIST, body, account_ref)
+        resp = self.call(LOGIN_COURSE_LIST, body, account_ref)
+        return _norm_courses(resp)
 
     def course_tasks(self, course_id, account_ref=None):
         """一门课的扁平任务表：章节 → 视频。"""
@@ -1209,10 +1429,11 @@ class ApiClient:
         return self.call("/school/resource/videoClick",
                          {"course_id": course_id, "avid": avid}, account_ref)
 
-    def video_record(self, course_id, avid, studytime, account_ref=None):
+    def video_record(self, course_id, avid, studytime, account_ref=None, note=None):
         return self.call("/school/resource/videoRecord",
                          {"course_id": course_id, "avid": avid,
-                          "studytime": int(studytime)}, account_ref, note="进度上报")
+                          "studytime": int(studytime)}, account_ref,
+                         note=note or "进度上报")
 
     def play_auth(self, course_id, avid, account_ref=None):
         q = urllib.parse.urlencode({"avid": avid, "course_id": course_id})
@@ -1230,6 +1451,11 @@ class ApiClient:
 def build(home=None, level="INFO", encrypt=None, quiet=False,
           console=True, keep_days=14, api_base=None, origin=None):
     """一次性把 logger + store + client 装好，CLI 与 Web 都走这里。"""
+    try:
+        import socket
+        socket.setdefaulttimeout(15)      # DNS/连接阶段也别无限等
+    except Exception:
+        pass
     home = home or DEFAULT_HOME
     os.makedirs(home, exist_ok=True)
     logger = Logger(home=home, level=level, console=console, quiet=quiet,

@@ -104,7 +104,8 @@ def hms(sec):
 
 
 def status_cn(s):
-    return {"ok": "有效", "invalid": "已失效", "unknown": "未校验"}.get(s, s or "-")
+    return {"ok": "有效", "invalid": "已失效", "unknown": "未校验",
+            "error": "异常"}.get(s, s or "-")
 
 
 # ==========================================================================

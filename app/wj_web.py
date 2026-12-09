@@ -82,6 +82,7 @@ PAGE = r"""<!DOCTYPE html>
   .tag.ok{color:var(--ok);border-color:#1c4a2c;background:#0f2016}
   .tag.invalid{color:var(--err);border-color:#4d2226;background:#1e1214}
   .tag.unknown{color:var(--dim);border-color:var(--line)}
+  .tag.error{color:#e0a800;border-color:#5a4813;background:#241f10}
   #log{max-height:64vh;overflow:auto;font-family:ui-monospace,Consolas,monospace;
        font-size:11.5px;line-height:1.7}
   #log .ln{display:grid;grid-template-columns:62px 44px 1fr;gap:8px;
@@ -111,7 +112,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <h2>添加账号</h2>
       <label>别名（便于区分，可留空）</label>
-      <input id="alias" placeholder="例如 张三-MOCK00001">
+      <input id="alias" placeholder="例如 张三-10000001">
       <label>整条 Cookie</label>
       <textarea id="cookie" placeholder="F12 → Network → 任一 php.wenjingketang.com 请求 → Request Headers → 复制整条 Cookie"></textarea>
       <div class="hint">必须包含 user_token=think:%7B...%7D；保存时会解析 access_token 并调用接口校验，Cookie 原文只存在本机账号文件里。</div>
@@ -183,7 +184,7 @@ async function loadAccs(){
         <div class="top">
           <span class="name">${esc(a.alias||'(未命名)')}
             ${a.current?'<span class="tag ok" style="margin-left:6px">当前</span>':''}</span>
-          <span class="tag ${a.status}">${({ok:'有效',invalid:'已失效',unknown:'未校验'})[a.status]||a.status}</span>
+          <span class="tag ${a.status}">${({ok:'有效',invalid:'已失效',unknown:'未校验',error:'异常'})[a.status]||a.status}</span>
         </div>
         <div class="meta">#${a.index} · ${a.id} · 创建 ${a.created_at||'-'}<br>
           cookie ${esc(a.cookie)} · token ${esc(a.token)}${a.last_check?'<br>最近校验 '+a.last_check+' (code='+a.last_code+')':''}</div>

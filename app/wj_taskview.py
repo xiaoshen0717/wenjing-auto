@@ -35,6 +35,41 @@ def hms(sec):
     sec = max(0, int(sec or 0))
     return "%d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60)
 
+def fresh_studytime(client, cid, avid, cache=None):
+    """问服务端这一节现在算到多少秒（失败返回 None）。
+
+    cache: {course_id: {avid: studytime}} —— 同一门课只拉一次，
+    否则「每节查一次 course_tasks」会让快速补齐从 1 秒变成 1 秒/节。
+    """
+    if cache is not None and cid in cache:
+        return cache[cid].get(avid)
+    m = {}
+    try:
+        d = client.course_tasks(cid) or {}
+        for x in d.get("tasks") or []:
+            try:
+                m[x.get("avid")] = int(x.get("studytime") or 0)
+            except (TypeError, ValueError):
+                m[x.get("avid")] = 0
+    except Exception:                                               # noqa: BLE001
+        m = {}
+    if cache is not None:
+        cache[cid] = m
+    return m.get(avid)
+
+
+def vnote(t, cur):
+    """日志尾注：第几讲 + 已学/总时长 + 百分比。"""
+    def _n(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+    L = _n(t.get("lengths"))
+    cur = _n(cur)
+    pct = int(round(cur * 100.0 / L)) if L > 0 else 0
+    return "%s · %s/%s（%d%%）" % ((t.get("title") or "")[:20], hms(cur), hms(L), pct)
+
 
 class TaskPage(ttk.Frame):
     """多课程任务页。父容器里铺满即可。"""
@@ -182,26 +217,46 @@ class TaskPage(ttk.Frame):
         self.scanning = True
         self.b_scan.configure(state="disabled")
         self.tip("正在读取课程列表 …")
+        self._scan_ticks = 0
         threading.Thread(target=self._scan_worker, daemon=True).start()
+        self.root.after(1000, self._scan_watch)
+
+    def _scan_watch(self):
+        """扫描看门狗：接口卡死时也要把按钮还回来，别让界面永远停在「正在读取」。"""
+        if not self.scanning:
+            return
+        self._scan_ticks = getattr(self, "_scan_ticks", 0) + 1
+        if self._scan_ticks >= 45:
+            self._scan_ticks = 0
+            self.load([], "扫描超时（接口 45 秒没响应），已恢复按钮；等 1 分钟再点。")
+            return
+        self.root.after(1000, self._scan_watch)
 
     def _scan_worker(self):
         q = self.app.q
         try:
-            # partnercode 优先取账号里记的，其次用配置里的（默认网址上那个）
+            # 切号后新账号的学校上下文（Pid / partnercode）往往还没补齐，
+            # 先用 /school/user/info 问一次；否则会拿上一个账号的机构码去查课程 → 空列表
             cur_id = self.app.store.current_id()
-            me = {}
-            for a in self.app.store.all():
-                if a.get("id") == cur_id:
-                    me = a
-                    break
-            partner = me.get("partnercode") or self.app.partnercode()
+            try:
+                ctx = self.client.school_ctx(cur_id)
+            except (core.ApiError, core.NetworkError) as e:
+                q.put(("msg", "WARN", "读取学校信息失败：%s" % str(e)[:60], None))
+                ctx = {"partnercode": "", "school_id": "", "source": ""}
+
+            partner = (ctx.get("partnercode") or "").strip()
+            if ctx.get("source") == "config" and partner:
+                q.put(("msg", "WARN",
+                       "账号档案里没有机构码，暂用配置里的 %s" % partner, None))
+
             res = self.client.course_list(partnercode=partner, limit=200) or {}
             # call() 已经剥掉外层 code/message，这里拿到的是 data 本身
             items = res.get("data") or res.get("list") or []
             if isinstance(items, dict):
                 items = items.get("data") or items.get("list") or []
             if not items:
-                q.put(("tasks", [], None, "课程列表为空"))
+                q.put(("tasks", [], None,
+                       "课程列表为空（机构码 partnercode=%s）" % (partner or "没取到")))
                 return
             courses = []
             for it in items:
@@ -227,18 +282,29 @@ class TaskPage(ttk.Frame):
         except Exception as e:                                  # noqa: BLE001
             q.put(("tasks", [], None, "异常：%r" % (e,)))
 
+    def reset(self, note=None):
+        """切号后用：把上一个账号留下的课程/任务清干净。"""
+        try:
+            self.stop_evt.set()
+        except Exception:
+            pass
+        self.running = False
+        self.load([], note or "已切换账号，点「扫描全部课程」重新读取。")
+
     def load(self, courses, note=None):
         self.scanning = False
         self.b_scan.configure(state="normal")
         if note:
             self.tip(note)
-        if not courses:
-            return
-        self.courses = courses
+        # 先清空：否则上一个账号的课程/任务会留在界面上，看着像“读取到了”其实是旧的
+        self.courses = courses or []
         self.checked.clear()
         self.tree.delete(*self.tree.get_children())
         self.tree_course.delete(*self.tree_course.get_children())
         self.rows.clear()
+        if not courses:
+            self._refresh_stats()
+            return
 
         total = done = 0
         for c in courses:
@@ -430,11 +496,22 @@ class TaskPage(ttk.Frame):
         if not acc:
             self.tip("先添加并选中一个账号。")
             return
-        # 该账号已有保存好的计划 → 直接按计划跑，不要求重新扫描
+        # 勾选优先：显式勾了任务就按勾选跑，方式永远听界面上的单选项
+        # （此前这里用 plan["mode"]，保存计划时选了"模拟真人"，
+        #   之后不管怎么切到"快速补齐"都会按真人跑，看着像"不是超快了"）
+        if self.checked:
+            picked = [dict(t, course_title=c["title"]) for c, t in self._all_tasks()
+                      if (c["course_id"], t["avid"]) in self.checked
+                      and t["lengths"] and t["studytime"] < t["lengths"]]
+            if picked:
+                self._kick(picked, self.mode.get(), note="按勾选执行")
+                return
+            self.tip("勾选的任务都已完成，换几节或直接点「全选未完成」。")
+            return
+        # 没有勾选：该账号存过计划就按计划的任务列表跑，但方式仍取界面选择
         plan = self.app.store.get_plan(acc)
         if plan and plan.get("tasks"):
-            self._kick(plan["tasks"], plan.get("mode") or self.mode.get(),
-                       note="按已保存计划执行")
+            self._kick(plan["tasks"], self.mode.get(), note="按已保存计划执行")
             return
         if not self.courses:
             self.tip("先扫描课程，或给该账号保存一个计划。")
@@ -479,13 +556,37 @@ class TaskPage(ttk.Frame):
                          args=(todo, mode, workers),
                          daemon=True).start()
 
+    _note = staticmethod(lambda t, cur: vnote(t, cur))
+
     def _one_task(self, t, mode):
-        """跑一节：fast 直接记满，sim 按 20 秒步进，real 按真人节奏，live 真播。"""
+        """跑一节：fast 直接记满，sim 按 20 秒步进，real 按真人节奏，live 真播。
+
+        服务端是「最后一次上报覆盖」而不是取最大值（实测：20 → 发 5 → 变回 5），
+        所以这里必须用「服务端当前值」做基线，并且上报值只增不减，
+        否则一节课已学的进度会被更小的值抹掉、状态回退成未完成。
+        """
         cid, avid = t["course_id"], t["avid"]
+        cache = getattr(self, "_fresh_cache", None)
+        fresh = fresh_studytime(getattr(self, "client", None), cid, avid, cache)
+        base = max(int(t.get("studytime") or 0), int(fresh or 0))
+        t = dict(t)
+        t["studytime"] = base
+        if base > 0:
+            pct = int(100.0 * base / max(1, int(t.get("lengths") or 0)))
+            try:
+                self.app.q.put(("tip", "%s：从 %s 续播（已学 %d%%）"
+                                % ((t.get("title") or "")[:16], hms(base), pct),
+                                None, None))
+            except Exception:                                       # noqa: BLE001
+                pass
         if mode == "live":
             pl = getattr(self, "_player", None)
             if pl is None:
                 raise core.ApiError("真播模式的浏览器没起来")
+            if base > 0:
+                raise core.ApiError(
+                    "这一节已有 %d 秒进度，真播会从头播放并把进度覆盖成更小的值，"
+                    "已跳过；请改用「快速补齐 / 模拟进度 / 模拟真人」" % base)
             title = t["title"][:16]
 
             def _tick(cur, dur):
@@ -502,7 +603,7 @@ class TaskPage(ttk.Frame):
             return
         if mode == "real":
             def _rec(cur):
-                self.client.video_record(cid, avid, cur)
+                self.client.video_record(cid, avid, cur, note=vnote(t, cur))
 
             def _step(cur, left):
                 self.app.q.put(("tip", "真人播放中：%s · 本节 %d%%（还剩 %d 分钟）"
@@ -510,19 +611,24 @@ class TaskPage(ttk.Frame):
                                    int(100.0 * cur / max(1, t["lengths"])),
                                    (left + 59) // 60), None, None))
 
-            core.pace_real(_rec, t["lengths"], t["studytime"],
+            core.pace_real(_rec, t["lengths"], base,
                            stop=self.app.stop_evt, on_step=_step)
         elif mode == "sim":
-            cur = t["studytime"]
+            cur = base
             while cur < t["lengths"] and not self.app.stop_evt.is_set():
                 cur = min(cur + 20, t["lengths"])
-                self.client.video_record(cid, avid, cur)
+                self.client.video_record(cid, avid, cur, note=vnote(t, cur))
                 time.sleep(1.0)
         else:
-            self.client.video_record(cid, avid, t["lengths"])
+            self.client.video_record(cid, avid, t["lengths"], note=vnote(t, t["lengths"]))
+        if cache is not None:
+            cache.setdefault(cid, {})[avid] = int(t.get("lengths") or 0)
 
     def _run_worker(self, todo, mode, workers=1):
         q = self.app.q
+        # 先跑「已经学过但没学完」的（按进度降序），再跑没开始的 —— 点开始是接着上次，而不是从第一课重来
+        self._fresh_cache = {}
+        todo = sorted(todo, key=lambda t: -int(t.get("studytime") or 0))
         total = len(todo)
         ok = 0
         if mode == "live":

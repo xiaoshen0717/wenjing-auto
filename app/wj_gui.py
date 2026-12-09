@@ -88,6 +88,9 @@ class App:
         self.logger, self.store, self.client = core.build(
             level="INFO", quiet=True, console=False)
         self.q = queue.Queue()          # 后台线程 → 界面
+        self.logs = {}                  # 账号 id → 日志行（按账号分开存）
+        self.alias_of = {}              # 账号 id → 别名（日志前缀用）
+        self.logger.sink = self._on_log  # 每条日志实时进界面
         self.worker = None
         self.stop_evt = threading.Event()
         self.running = False
@@ -227,7 +230,7 @@ class App:
         ttk.Label(row2, text="方式", style="Card.TLabel").pack(side="left")
         self.mode = tk.StringVar(value="trial")
         for val, txt in (("trial", "试跑 1 节"), ("fast", "快速补齐"),
-                         ("sim", "模拟 20s/次")):
+                         ("sim", "模拟 20s/次"), ("real", "模拟真人")):
             ttk.Radiobutton(row2, text=txt, value=val, variable=self.mode,
                             style="Card.TLabel").pack(side="left", padx=(10, 0))
 
@@ -239,6 +242,9 @@ class App:
         self.b_stop = ttk.Button(row3, text="停止", command=self._stop,
                                  state="disabled")
         self.b_stop.pack(side="left", padx=8)
+        self.b_all = ttk.Button(row3, text="全部账号同时刷",
+                                command=self._start_all)
+        self.b_all.pack(side="left", padx=(0, 8))
         self.v_silent = tk.BooleanVar(value=True)
         ttk.Checkbutton(row3, text="开始后最小化到后台（静默）",
                         variable=self.v_silent,
@@ -248,6 +254,15 @@ class App:
         self.pb.pack(fill="x", pady=(14, 6))
         self.l_prog = ttk.Label(rbody, text="就绪", style="Hint.TLabel")
         self.l_prog.pack(anchor="w")
+
+        logbar = ttk.Frame(rbody)
+        logbar.pack(fill="x", pady=(8, 0))
+        ttk.Label(logbar, text="日志", style="Hint.TLabel").pack(side="left")
+        self.l_logacc = ttk.Label(logbar, text="（当前账号）", style="Hint.TLabel")
+        self.l_logacc.pack(side="left", padx=(6, 0))
+        self.v_logall = tk.BooleanVar(value=False)
+        ttk.Checkbutton(logbar, text="看全部账号", variable=self.v_logall,
+                        command=self._render_log, style="Card.TLabel").pack(side="right")
 
         self.txt = scrolledtext.ScrolledText(
             rbody, height=14, bg="#0f172a", fg="#e2e8f0", insertbackground="#e2e8f0",
@@ -269,6 +284,7 @@ class App:
         for i in self.tree.get_children():
             self.tree.delete(i)
         rows = self.store.all()
+        self.alias_of = {r["id"]: (r["alias"] or r["id"]) for r in rows}
         for r in rows:
             self.tree.insert("", "end", iid=r["id"],
                              values=(("● " if r["current"] else "   ")
@@ -282,6 +298,8 @@ class App:
         else:
             self._set_status("还没有账号 —— 先点「添加账号」")
         self._sync_buttons()
+        if getattr(self, "v_logall", None) is not None:
+            self._render_log()          # 切号后日志框跟着换成该账号的
 
     def _sync_buttons(self):
         has = bool(self.tree.selection())
@@ -291,6 +309,10 @@ class App:
         self.b_add.configure(state="disabled" if busy else "normal")
         self.b_start.configure(state="disabled" if (busy or not self.store.all()) else "normal")
         self.b_stop.configure(state="normal" if busy else "disabled")
+        b_all = getattr(self, "b_all", None)
+        if b_all is not None:
+            # 失效账号也能试（刷新状态用），但一个账号都没有时置灰
+            b_all.configure(state="disabled" if (busy or not self.store.all()) else "normal")
 
     def _selected(self):
         sel = self.tree.selection()
@@ -458,7 +480,15 @@ class App:
             messagebox.showerror(APP_NAME, str(e))
             return
         self._load_accounts()
-        self._append("切换当前账号 → %s" % rid)
+        alias = rid
+        try:
+            alias = self.store.get(rid)[0].get("alias") or rid
+        except core.WJError:
+            pass
+        self._append("切换当前账号 → %s" % alias)
+        page = getattr(self, "task_page", None)
+        if page is not None:
+            page.reset("当前账号已切换 → %s，点「扫描全部课程」重新读取。" % alias)
 
     def _check_selected(self):
         rid = self._selected()
@@ -467,14 +497,14 @@ class App:
         self.b_chk.configure(state="disabled", text="校验中…")
 
         def _watchdog():
-            # 防卡死：8 秒后若按钮还是「校验中」就恢复，避免一直灰着
+            # 防卡死：接口慢（超时 15s × 重试）时先说明情况，别让人以为死了
             try:
                 if str(self.b_chk.cget("text")) == "校验中…":
                     self.b_chk.configure(state="normal", text="校验")
-                    self._append("校验超时（接口无响应），已恢复按钮")
+                    self._append("校验较慢（接口 25 秒没回），已恢复按钮；结果回来仍会写日志")
             except Exception:
                 pass
-        self.root.after(8000, _watchdog)
+        self.root.after(25000, _watchdog)
 
         def work():
             try:
@@ -524,6 +554,126 @@ class App:
                                       daemon=True)
         self.worker.start()
 
+    def _start_all(self):
+        # 多账号同时跑：日志默认切到"全部账号"，否则只看当前账号，看起来像只有一个号在跑
+        try:
+            if not self.v_logall.get():
+                self.v_logall.set(True)
+                self._render_log()
+        except Exception:                                           # noqa: BLE001
+            pass
+        """多账号同时刷：每个账号一个线程，各自的课程/进度互不影响。"""
+        if self.running:
+            return
+        accs = [a for a in self.store.all() if a["status"] != "invalid"]
+        if not accs:
+            messagebox.showinfo(APP_NAME, "没有可用账号（失效的先用「校验」重新登录）。")
+            return
+        mode = self.mode.get()
+        self.stop_evt.clear()
+        self.running = True
+        self.acct_busy = {a["id"]: True for a in accs}
+        self._all_left = len(accs)
+        self._all_ok = 0
+        self.pb.configure(value=0, maximum=len(accs))
+        self._sync_buttons()
+        self._append("开始：%d 个账号同时刷（方式=%s）" % (len(accs), mode))
+        if self.v_silent.get():
+            self.root.iconify()
+        for a in accs:
+            t = threading.Thread(target=self._run_account,
+                                 args=(a["id"], a["alias"] or a["id"], mode),
+                                 daemon=True)
+            t.start()
+
+    def _row_set(self, acc_id, col, text):
+        """改账号表某一列（主线程调用）。"""
+        try:
+            vals = list(self.tree.item(acc_id, "values"))
+            if len(vals) >= 4:
+                vals[3] = text
+                self.tree.item(acc_id, values=vals)
+            self.tree.set(acc_id, col, text) if col in ("status",) else None
+        except Exception:                                           # noqa: BLE001
+            pass
+
+
+    @staticmethod
+    def _vnote(title, cur, total):
+        """日志尾注：第几讲 + 进度（分:秒/总） + 百分比。"""
+        try:
+            cur = int(cur or 0)
+            total = int(total or 0)
+        except (TypeError, ValueError):
+            cur = total = 0
+        pct = int(round(cur * 100.0 / total)) if total > 0 else 0
+        return "%s · %d:%02d/%d:%02d（%d%%）" % ((title or "")[:20],
+                                                 cur // 60, cur % 60,
+                                                 total // 60, total % 60, pct)
+
+    def _fill_one(self, t, mode, acc_id):
+        """刷一节（t 来自 course_tasks 的任务字典）。"""
+        cid = _int(t.get("course_id"))
+        avid = t.get("avid")
+        lengths = _int(t.get("lengths"))
+        cur0 = _int(t.get("studytime"))
+        title = t.get("title") or ""
+        rec = lambda sec: self.client.video_record(
+            cid, avid, sec, account_ref=acc_id,
+            note=self._vnote(title, sec, lengths))
+        if mode == "fast":
+            rec(lengths)
+        elif mode == "sim":
+            cur = cur0
+            while cur < lengths and not self.stop_evt.is_set():
+                cur = min(cur + 20, lengths)
+                rec(cur)
+                if self.stop_evt.wait(1.0):
+                    break
+        else:
+            # real：真人节奏（多账号同时跑时各自独立计时）
+            core.pace_real(rec, lengths, cur0, stop=self.stop_evt)
+
+    def _run_account(self, acc_id, alias, mode):
+        q = self.q
+        ok = 0
+        try:
+            q.put(("acct_status", acc_id, "读课程…", None))
+            cl = self.client.course_list(account_ref=acc_id, limit=200) or {}
+            courses = cl.get("data") or []
+            if not courses:
+                q.put(("msg", "WARN", "[%s] 没有课程" % alias, acc_id))
+                q.put(("acct_done", acc_id, 0, "无课程"))
+                return
+            todo = []
+            for c in courses:
+                cid = _int(c.get("course_id"))
+                if not cid:
+                    continue
+                d = self.client.course_tasks(cid, account_ref=acc_id) or {}
+                for t in d.get("tasks") or []:
+                    if _int(t.get("lengths")) > 0 and _int(t.get("studytime")) < _int(t.get("lengths")):
+                        todo.append(t)
+            if mode == "trial":
+                todo = todo[:1]
+            q.put(("msg", "INFO", "[%s] %d 门课，待补 %d 节"
+                   % (alias, len(courses), len(todo)), acc_id))
+            if not todo:
+                q.put(("acct_done", acc_id, 0, "已全部完成"))
+                return
+            for i, t in enumerate(todo, 1):
+                if self.stop_evt.is_set():
+                    break
+                q.put(("acct_status", acc_id, "刷课 %d/%d·%s" % (i, len(todo),
+                       (t.get("title") or "")[:10]), None))
+                self._fill_one(t, mode, acc_id)
+                ok += 1
+            q.put(("acct_done", acc_id, ok, "完成" if not self.stop_evt.is_set() else "已停止"))
+        except core.AuthExpired as e:
+            q.put(("acct_done", acc_id, ok, "登录失效：%s" % str(e)[:40]))
+        except Exception as e:                                      # noqa: BLE001
+            q.put(("acct_done", acc_id, ok, "失败：%s" % str(e)[:40]))
+
     def _stop(self):
         if self.running:
             self.stop_evt.set()
@@ -571,10 +721,10 @@ class App:
                         t = v["studytime"]
                         while t < v["lengths"] and not self.stop_evt.is_set():
                             t = min(t + 20, v["lengths"])
-                            self.client.video_record(cid, v["avid"], t)
+                            self.client.video_record(cid, v["avid"], t, note=self._vnote(v["title"], t, v["lengths"]))
                             time.sleep(1.0)
                     else:
-                        self.client.video_record(cid, v["avid"], v["lengths"])
+                        self.client.video_record(cid, v["avid"], v["lengths"], note=self._vnote(v["title"], v["lengths"], v["lengths"]))
                     ok += 1
                 except core.AuthExpired as e:
                     q.put(("msg", "ERROR", "登录失效：%s" % str(e)[:80], None))
@@ -751,7 +901,27 @@ class App:
     def _drain(self):
         try:
             while True:
-                kind, a, b, d = self.q.get_nowait()
+                try:
+                    item = self.q.get_nowait()
+                except queue.Empty:
+                    break
+                # 消息元组长度不一（("checked", rid, res) 只有 3 个元素），
+                # 硬解包 4 个会抛 ValueError，整个泵就此停摆 —— 界面才会永远「校验中…」
+                item = tuple(item) + (None,) * (4 - len(item))
+                kind, a, b, d = item[:4]
+                try:
+                    self._handle(kind, a, b, d)
+                except Exception as exc:                     # noqa: BLE001
+                    # 单条消息处理失败不能把整个泵打死，否则界面会停在「校验中…」
+                    try:
+                        self._append("[界面] 处理 %s 消息出错：%r" % (kind, exc))
+                    except Exception:
+                        pass
+        finally:
+            self.root.after(120, self._drain)
+
+    def _handle(self, kind, a, b, d):
+        if True:
                 if kind == "msg":
                     self._append("[%s] %s" % (a, b))
                 elif kind == "total":
@@ -811,6 +981,31 @@ class App:
                     if self.task_page:
                         self.task_page.on_done(a, b, d)
                     self._append("课程任务结束：成功 %d/%d 节 %s" % (a, b, d or ""))
+                elif kind == "acct_status":
+                    self._row_set(a, "status", str(b))
+                elif kind == "acct_done":
+                    self._row_set(a, "status", ("完成 %d 节" % _int(b)) if d == "完成" else str(d))
+                    self._append("账号 %s：%s（%d 节）" % (a, d, _int(b)), a)
+                    self._acct_result = getattr(self, "_acct_result", {})
+                    self._acct_result[a] = ("完成 %d 节" % _int(b)) if d == "完成" else str(d)
+                    self._all_left = max(0, getattr(self, "_all_left", 1) - 1)
+                    self._all_ok = getattr(self, "_all_ok", 0) + _int(b)
+                    self.pb.configure(value=float(self.pb["maximum"] or 0) - float(self._all_left))
+                    if self._all_left <= 0:
+                        self.running = False
+                        self._sync_buttons()
+                        self._append("全部账号跑完：共补 %d 节" % self._all_ok)
+                        self._load_accounts()
+                        for aid, txt in getattr(self, "_acct_result", {}).items():
+                            self._row_set(aid, "status", txt)
+                elif kind == "log":
+                    # _on_log 塞的是 ("log", 行, 账号 id, None)
+                    self._store_log(b or "-", a or "")
+                    if self._log_visible(b or "-"):
+                        self.txt.configure(state="normal")
+                        self.txt.insert("end", (a or "") + "\n")
+                        self.txt.see("end")
+                        self.txt.configure(state="disabled")
                 elif kind == "live_fail":
                     self._append("[ERROR] %s" % a)
                     try:
@@ -818,9 +1013,6 @@ class App:
                         messagebox.showwarning("真播模式没能启动", a)
                     except Exception:                       # noqa: BLE001
                         pass
-        except queue.Empty:
-            pass
-        self.root.after(120, self._drain)
 
     # ---------------- 小工具 ----------------
     def partnercode(self):
@@ -832,12 +1024,72 @@ class App:
         except Exception:
             return ""
 
-    def _append(self, text):
-        line = "%s  %s\n" % (time.strftime("%H:%M:%S"), text)
+    def _append(self, text, acc=None):
+        line = "%s  %s" % (time.strftime("%H:%M:%S"), text)
+        key = acc or self.store.current_id() or "-"
+        self._store_log(key, line)
+        if self._log_visible(key):
+            self.txt.configure(state="normal")
+            self.txt.insert("end", line + "\n")
+            self.txt.see("end")
+            self.txt.configure(state="disabled")
+
+    # ---------------- 按账号分开的日志 ----------------
+    def _log_visible(self, key):
+        if self.v_logall.get():
+            return True
+        return key in ("-", self.store.current_id())
+
+    def _store_log(self, key, line):
+        buf = self.logs.setdefault(key, [])
+        buf.append(line)
+        if len(buf) > 800:                 # 每个账号最多留 800 行，避免吃内存
+            del buf[:len(buf) - 800]
+
+    def _render_log(self):
         self.txt.configure(state="normal")
-        self.txt.insert("end", line)
+        self.txt.delete("1.0", "end")
+        if self.v_logall.get():
+            merged = []
+            for key, buf in self.logs.items():
+                merged.extend(buf)
+            merged.sort()
+            for line in merged:
+                self.txt.insert("end", line + "\n")
+            self.l_logacc.configure(text="（全部账号）")
+        else:
+            key = self.store.current_id() or "-"
+            for line in self.logs.get(key, []):
+                self.txt.insert("end", line + "\n")
+            rec = {}
+            try:
+                rec, _, _ = self.store.get(key) if key != "-" else ({}, None, None)
+            except Exception:
+                rec = {}
+            self.l_logacc.configure(
+                text=("（只看 %s · 勾右边「看全部账号」看全部）"
+                      % (rec.get("alias") or "当前账号")) if key != "-" else "（通用）")
         self.txt.see("end")
         self.txt.configure(state="disabled")
+
+    def _on_log(self, rec):
+        """Logger.sink：后台线程里被调用，只能往队列里塞。"""
+        ts = (rec.get("ts") or "")[11:]
+        parts = [ts, "[%s]" % rec.get("level", "INFO"), rec.get("event", "")]
+        if rec.get("path"):
+            parts.append(rec["path"])
+        if rec.get("code") is not None:
+            parts.append("code=%s" % rec["code"])
+        if rec.get("elapsed_ms") is not None:
+            parts.append("%sms" % rec["elapsed_ms"])
+        if rec.get("note"):
+            parts.append(str(rec["note"])[:160])
+        acc = rec.get("account") or "-"
+        line = "  ".join(p for p in parts if p)
+        tag = self.alias_of.get(acc) if acc != "-" else None
+        if tag:
+            line = "[%s] %s" % (tag, line)
+        self.q.put(("log", line, acc, None))
 
     def _set_prog(self, text):
         self.l_prog.configure(text=text)
@@ -854,7 +1106,8 @@ class App:
 
 
 def _status_cn(s):
-    return {"ok": "有效", "invalid": "已失效", "unknown": "未校验"}.get(s, s or "-")
+    return {"ok": "有效", "invalid": "已失效", "unknown": "未校验",
+            "error": "异常"}.get(s, s or "-")
 
 
 def _int(v):

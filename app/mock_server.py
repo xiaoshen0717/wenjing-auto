@@ -29,14 +29,15 @@ FAIL_ONCE_PATHS = {}          # path -> 剩余失败次数（用来测重试）
 CALLS = []                    # 收到的请求流水，自测里可查
 
 # 账号密码登录用（自测里 client.login 走这套）
-MOCK_USER = "13800001111"
+MOCK_USER = "13800000000"
 MOCK_PWD = "mock-pass-123"
 MOCK_LOGIN_TOKEN = "mock-login-token-0001"
 VALID_TOKENS.add(MOCK_LOGIN_TOKEN)
 
 # 登录后 /school/user/info 返回的学校上下文（真实接口里 partner.id 就是 Pid 头）
 MOCK_SCHOOL_ID = "8888"
-MOCK_PARTNERCODE = "MOCK00001"
+MOCK_PARTNERCODE = "10000001"
+USERINFO_FAIL = [False]      # /__mock__/fail_userinfo 开关：让 user/info 返回非 0 业务码
 
 # 这些业务接口后端会校验 Pid 头（=学校 id），缺了就 422
 _REQUIRE_PID = {"/school/userCourse/index", "/school/userCourse/info",
@@ -47,11 +48,11 @@ _REQUIRE_PID = {"/school/userCourse/index", "/school/userCourse/info",
 
 COURSES = [
     {"course_id": 1, "course_title": "模拟课程 A · 马克思主义基本原理",
-     "partnercode": "MOCK00001", "video_num": 4, "study_progress": 25},
+     "partnercode": "10000001", "video_num": 4, "study_progress": 25},
     {"course_id": 2, "course_title": "模拟课程 B · 大学英语",
-     "partnercode": "MOCK00001", "video_num": 6, "study_progress": 0},
+     "partnercode": "10000001", "video_num": 6, "study_progress": 0},
     {"course_id": 3, "course_title": "模拟课程 C · 数据库原理",
-     "partnercode": "MOCK00001", "video_num": 3, "study_progress": 0},
+     "partnercode": "10000001", "video_num": 3, "study_progress": 0},
 ]
 
 _CHAPTERS = {
@@ -174,6 +175,11 @@ class Handler(BaseHTTPRequestHandler):
             FAIL_ONCE_PATHS[p] = int(body.get("times", 1))
             return self._send(200, {"code": 0, "msg": "ok",
                                     "data": FAIL_ONCE_PATHS})
+        if path == "/__mock__/fail_userinfo":
+            # 让 user/info 返回非 401 的业务错误，用来验证"业务错误 != 登录失效"
+            USERINFO_FAIL[0] = bool(body.get("on", True))
+            return self._send(200, {"code": 0, "msg": "ok",
+                                    "data": USERINFO_FAIL[0]})
         if path == "/__mock__/calls":
             return self._send(200, {"code": 0, "msg": "ok", "data": CALLS})
 
@@ -200,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # 当前登录人档案（白名单，不加 Pid 也通；返回 partnerUser 学校上下文）
         if path == "/school/user/info":
+            if USERINFO_FAIL[0]:
+                return self._send(200, {"code": 422, "msg": "学校id不能为空"})
             return self._send(200, {"code": 0, "msg": "ok", "data": {
                 "user": {"user_id": 1001, "partner_id": int(MOCK_SCHOOL_ID),
                          "username": MOCK_USER},

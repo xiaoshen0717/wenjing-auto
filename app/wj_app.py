@@ -286,6 +286,16 @@ def cmd_fill(args, logger, store, client):
         try:
             if args.mode == "fast":
                 client.video_record(args.course, v["avid"], v["lengths"])
+            elif args.mode == "real":
+                # 模拟真人：按真实时间走（一节课 ≈ 时长×1.1），带抖动与偶发停顿
+                from wj_core import pace_real
+                final, n = pace_real(
+                    lambda cur: client.video_record(args.course, v["avid"], cur),
+                    v["lengths"], studytime=v["studytime"],
+                    on_step=lambda cur, left: print("    %s / %s（剩 %s）"
+                                                    % (hms(cur), hms(v["lengths"]),
+                                                       hms(left))))
+                print("    真人节奏完成：%s，上报 %d 次" % (hms(final), n))
             else:
                 t = v["studytime"]
                 while t < v["lengths"]:
@@ -443,7 +453,8 @@ def build_parser():
     # fill
     f = sub.add_parser("fill", help="补齐指定课程的学习进度")
     f.add_argument("--course", type=int, default=1)
-    f.add_argument("--mode", choices=["fast", "sim"], default="fast")
+    f.add_argument("--mode", choices=["fast", "sim", "real"], default="fast",
+                        help="fast=一次补齐 / sim=按固定步长 / real=模拟真人节奏")
     f.add_argument("--step", type=int, default=20, help="sim 模式步长（秒）")
     f.add_argument("--interval", type=float, default=1.0, help="sim 模式间隔（秒）")
     f.add_argument("--limit", type=int, default=0, help="只处理前 N 个（试跑用）")

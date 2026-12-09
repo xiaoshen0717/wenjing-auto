@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
@@ -15,8 +15,14 @@ del /q build_hooks.txt >nul 2>nul
 python -m PyInstaller --noconfirm --onedir --windowed --name wenjing --icon app.ico --add-data "app.ico;." --hidden-import wj_web --hidden-import wj_taskview --hidden-import wj_browser --hidden-import wj_webview --hidden-import wj_cdp --hidden-import wj_player --hidden-import webview --hidden-import webview.platforms.edgechromium --hidden-import webview.platforms.winforms --hidden-import clr --collect-all webview --collect-all pythonnet --additional-hooks-dir "%PYHOOKS%" --distpath dist --workpath build wj_gui.py || goto :err
 
 echo [3/4] place output
-if exist "dist\文旌课堂助手" rd /s /q "dist\文旌课堂助手"
-mkdir "dist\文旌课堂助手"
+rem 注意：绝不能整目录删除 —— data\ 里放的是账号和日志，删了就等于把用户数据清了。
+if not exist "dist\文旌课堂助手" mkdir "dist\文旌课堂助手"
+if exist "dist\文旌课堂助手\_internal" rd /s /q "dist\文旌课堂助手\_internal"
+if exist "dist\文旌课堂助手\文旌课堂助手.exe" del /q "dist\文旌课堂助手\文旌课堂助手.exe"
+if exist "dist\文旌课堂助手\data" (
+    if not exist "dist\data-backup" mkdir "dist\data-backup"
+    xcopy /e /i /y /q "dist\文旌课堂助手\data" "dist\data-backup" >nul
+)
 copy /y "dist\wenjing\wenjing.exe" "dist\文旌课堂助手\文旌课堂助手.exe" >nul
 xcopy /e /i /y /q "dist\wenjing\_internal" "dist\文旌课堂助手\_internal" >nul
 rd /s /q "dist\wenjing"
