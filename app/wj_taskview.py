@@ -139,8 +139,10 @@ class TaskPage(ttk.Frame):
         bar = ttk.Frame(right)
         bar.pack(fill="x")
         ttk.Label(bar, text="任务列表", foreground=MUTED).pack(side="left")
-        ttk.Button(bar, text="全选未完成", command=self.check_all_todo).pack(side="right")
-        ttk.Button(bar, text="清空选择", command=self.check_none).pack(side="right", padx=6)
+        ttk.Button(bar, text="全选", command=self.check_all).pack(side="right")
+        ttk.Button(bar, text="全选未完成",
+                   command=self.check_all_todo).pack(side="right", padx=6)
+        ttk.Button(bar, text="清空选择", command=self.check_none).pack(side="right")
 
         wrap = ttk.Frame(right)
         wrap.pack(fill="both", expand=True, pady=(4, 0))
@@ -174,6 +176,8 @@ class TaskPage(ttk.Frame):
         self.b_go.pack(side="right", padx=8)
         self.b_save = ttk.Button(foot, text="保存任务计划", command=self.save_plan)
         self.b_save.pack(side="right", padx=(0, 8))
+        self.b_redo = ttk.Button(foot, text="重刷勾选", command=self.redo_checked)
+        self.b_redo.pack(side="right", padx=(0, 8))
 
         par = ttk.Frame(foot)
         par.pack(side="right", padx=(0, 16))
@@ -187,7 +191,9 @@ class TaskPage(ttk.Frame):
         mode = ttk.Frame(foot)
         mode.pack(side="right", padx=(0, 16))
         ttk.Label(mode, text="方式", foreground=MUTED).pack(side="left")
-        self.mode = tk.StringVar(value="fast")
+        # 与账号与刷课页共用同一个 StringVar，任一处改都同时生效
+        self.mode = getattr(getattr(self, "app", None), "mode", None) \
+            or tk.StringVar(value="fast")
         for text, val in (("快速补齐", "fast"), ("模拟进度", "sim"),
                           ("模拟真人", "real"), ("真播(浏览器)", "live")):
             ttk.Radiobutton(mode, text=text, value=val,
@@ -412,6 +418,14 @@ class TaskPage(ttk.Frame):
             for t in c["tasks"]:
                 yield c, t
 
+    def check_all(self):
+        """全选：连已完成的节一起勾上（配合「重刷勾选」用）。"""
+        self.checked.clear()
+        for c, t in self._all_tasks():
+            self.checked.add((c["course_id"], t["avid"]))
+        self._repaint_checks()
+        self._sync_sel()
+
     def check_all_todo(self):
         self.checked.clear()
         for c, t in self._all_tasks():
@@ -462,6 +476,27 @@ class TaskPage(ttk.Frame):
         self.l_tip.configure(text=text)
 
     # ---------------- 计划保存 / 复跑 ----------------
+    def redo_checked(self):
+        """只重刷勾选里“已完成”的节：刷新学习时间，不改完成度。"""
+        if getattr(self.app, "running", False):
+            self.tip("正在跑，先点「停止」。")
+            return
+        if not self.checked:
+            self.tip("先勾选要重刷的节（点任务名前的小方框）。")
+            return
+        picked = [dict(t, course_title=c["title"])
+                  for c, t in self._all_tasks()
+                  if (c["course_id"], t["avid"]) in self.checked]
+        done = [t for t in picked
+                if t.get("lengths") and int(t.get("studytime") or 0) >= int(t.get("lengths"))]
+        if not picked:
+            self.tip("勾选的节不在当前列表里，重新扫描试试。")
+            return
+        if not done:
+            self.tip("勾选的 %d 节都还没完成；重刷只处理已完成的节。" % len(picked))
+            return
+        self.app.redo_items(done, "勾选 %d 节" % len(done), self.mode.get())
+
     def save_plan(self):
         """把当前勾选（或全部未完成）存成该账号的任务计划。"""
         acc = self.app.store.current_id()

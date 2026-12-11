@@ -313,6 +313,68 @@ def cmd_fill(args, logger, store, client):
     return 0
 
 
+def cmd_redo(args, logger, store, client):
+    """只重刷已完成的节：刷新“最后学习时间”，不改完成度。"""
+    avids = set(x.strip() for x in (args.avid or "").split(",") if x.strip())
+    done = []
+    cl = client.course_list(limit=200) or {}
+    for c in cl.get("data") or []:
+        cid = int(c.get("course_id") or 0)
+        if not cid:
+            continue
+        if args.course and cid != args.course:
+            continue
+        d = client.course_tasks(cid) or {}
+        for v in d.get("tasks") or []:
+            ln = int(v.get("lengths") or 0)
+            st = int(v.get("studytime") or 0)
+            if ln <= 0 or st < ln:
+                continue
+            if avids and str(v.get("avid")) not in avids:
+                continue
+            done.append(v)
+    if not done:
+        print("没有符合条件的已完成视频（--course/--avid 过滤后为空）。")
+        return 0
+    total_s = sum(int(v.get("lengths") or 0) for v in done)
+    print("重刷 %d 节已完成视频，模式=%s，合计视频时长 %.1f 小时"
+          % (len(done), args.mode, total_s / 3600.0))
+    if args.dry_run:
+        for v in done:
+            print("  course=%s avid=%s %s"
+                  % (v.get("course_id"), v.get("avid"), (v.get("title") or "")[:30]))
+        print("（--dry-run：未发送任何请求）")
+        return 0
+    ok = 0
+    for i, v in enumerate(done, 1):
+        cid = int(v.get("course_id"))
+        avid = str(v.get("avid"))
+        ln = int(v.get("lengths") or 0)
+        print("[%d/%d] %s %s  已完成 %s"
+              % (i, len(done), avid, (v.get("title") or "")[:24], hms(ln)))
+        try:
+            if args.mode == "real":
+                import time
+                waited = 0
+                step = float(core.REAL_STEP or 10)
+                while waited < ln:
+                    client.video_record(cid, avid, ln)
+                    print("    保持 100%%（剩 %s）" % hms(ln - waited))
+                    pause = min(step, ln - waited)
+                    time.sleep(pause)
+                    waited += pause
+            else:
+                client.video_record(cid, avid, ln)
+            ok += 1
+        except AuthExpired as e:
+            print("!! " + str(e))
+            return 3
+        except (ApiError, NetworkError) as e:
+            print("!! 失败：%s" % e)
+    print("重刷完成 %d/%d。可用 course list 复核最后学习时间。" % (ok, len(done)))
+    return 0
+
+
 # ==========================================================================
 # log
 # ==========================================================================
@@ -459,6 +521,17 @@ def build_parser():
     f.add_argument("--interval", type=float, default=1.0, help="sim 模式间隔（秒）")
     f.add_argument("--limit", type=int, default=0, help="只处理前 N 个（试跑用）")
 
+    # redo
+    r = sub.add_parser("redo", help="重刷已完成的视频（只刷新学习时间，不改完成度）")
+    r.add_argument("--course", type=int, default=0,
+                   help="只处理这门课程（0=全部课程）")
+    r.add_argument("--avid", default="",
+                   help="只处理这些 avid（逗号分隔，可先用 --dry-run 看）")
+    r.add_argument("--mode", choices=["fast", "sim", "real"], default="fast",
+                   help="fast=每节只报一次（快）/ real=按节时长铺开（很慢）")
+    r.add_argument("--dry-run", action="store_true",
+                   help="只列出要重刷的节，不发请求")
+
     # log
     logp = sub.add_parser("log", help="日志")
     l_sub = logp.add_subparsers(dest="action", required=True)
@@ -500,6 +573,7 @@ def main(argv=None):
         ("account", "check"): cmd_account_check,
         ("course", "list"): cmd_course_list,
         ("fill", None): cmd_fill,
+        ("redo", None): cmd_redo,
         ("log", "tail"): cmd_log_tail,
         ("log", "stats"): cmd_log_stats,
         ("doctor", None): cmd_doctor,

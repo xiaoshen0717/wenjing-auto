@@ -11,7 +11,7 @@ wj_core.py —— 文旌课堂工具的核心层
 本模块不含任何界面，CLI（wj_app.py）和 Web 面板（wj_web.py）都只调它。
 零第三方依赖：仅用标准库。
 
-复用自最早那版单文件 CLI（legacy/wenjing_auto.py）的：
+复用自 D:\\dsh\\wenjing-auto\\wenjing_auto.py 的：
     - token_from_cookie 的解析口径（think:{...} → token.access_token）
     - api_call 的请求头组合（Guard: user / Client-Type: pc / Bearer）
     - retries=3、401 判定、信封 {code, message, msg, data}

@@ -29,7 +29,7 @@ FAIL_ONCE_PATHS = {}          # path -> 剩余失败次数（用来测重试）
 CALLS = []                    # 收到的请求流水，自测里可查
 
 # 账号密码登录用（自测里 client.login 走这套）
-MOCK_USER = "13800000000"
+MOCK_USER = "13800001111"
 MOCK_PWD = "mock-pass-123"
 MOCK_LOGIN_TOKEN = "mock-login-token-0001"
 VALID_TOKENS.add(MOCK_LOGIN_TOKEN)

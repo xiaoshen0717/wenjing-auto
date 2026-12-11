@@ -72,6 +72,15 @@ import wj_core as core
 APP_NAME = "文旌课堂助手"
 VERSION = "1.0"
 
+# 方式 → 中文说明（日志、提示共用）
+_MODE_CN = {
+    "trial": "试跑 1 节",
+    "fast": "快速补齐",
+    "sim": "模拟进度",
+    "real": "模拟真人",
+    "live": "真播（浏览器）",
+}
+
 BG = "#f5f6f8"
 CARD = "#ffffff"
 INK = "#1f2328"
@@ -97,6 +106,9 @@ class App:
         self.done = 0
         self.total = 0
 
+        # 「方式」全应用共用一份：课程任务页与账号与刷课页看到的是同一个选择，
+        # 否则在任务页选好"模拟真人"，切到账号页点"全部账号同时刷"仍会跑默认值。
+        self.mode = tk.StringVar(value="fast")
         self._init_style()
         self._build()
         self._load_accounts()
@@ -228,9 +240,10 @@ class App:
         row2 = ttk.Frame(rbody, style="Card.TFrame")
         row2.pack(fill="x", pady=(12, 0))
         ttk.Label(row2, text="方式", style="Card.TLabel").pack(side="left")
-        self.mode = tk.StringVar(value="trial")
+        # 与课程任务页共用 self.mode（在 __init__ 里创建），不在这里再 new 一个
         for val, txt in (("trial", "试跑 1 节"), ("fast", "快速补齐"),
-                         ("sim", "模拟 20s/次"), ("real", "模拟真人")):
+                         ("sim", "模拟 20s/次"), ("real", "模拟真人"),
+                         ("live", "真播(浏览器)")):
             ttk.Radiobutton(row2, text=txt, value=val, variable=self.mode,
                             style="Card.TLabel").pack(side="left", padx=(10, 0))
 
@@ -245,6 +258,9 @@ class App:
         self.b_all = ttk.Button(row3, text="全部账号同时刷",
                                 command=self._start_all)
         self.b_all.pack(side="left", padx=(0, 8))
+        self.b_redo = ttk.Button(row3, text="重刷已完成",
+                                 command=self._redo_done)
+        self.b_redo.pack(side="left", padx=(0, 8))
         self.v_silent = tk.BooleanVar(value=True)
         ttk.Checkbutton(row3, text="开始后最小化到后台（静默）",
                         variable=self.v_silent,
@@ -300,6 +316,23 @@ class App:
         self._sync_buttons()
         if getattr(self, "v_logall", None) is not None:
             self._render_log()          # 切号后日志框跟着换成该账号的
+        self._sync_mode_from_plan()
+
+    def _sync_mode_from_plan(self):
+        """把「方式」对齐到当前账号已保存计划里的方式。
+
+        这样你上次保存计划时选的「模拟真人」，重启后仍然是它，
+        不会被默认值悄悄改回「快速补齐」；手动点过单选框后以你的选择为准。
+        """
+        try:
+            acc = self.store.current_id()
+            plan = (self.store.get_plan(acc) if acc else None) or {}
+            m = plan.get("mode")
+            if m in ("trial", "fast", "sim", "real", "live"):
+                if self.mode.get() != m:
+                    self.mode.set(m)
+        except Exception:                                           # noqa: BLE001
+            pass
 
     def _sync_buttons(self):
         has = bool(self.tree.selection())
@@ -313,6 +346,9 @@ class App:
         if b_all is not None:
             # 失效账号也能试（刷新状态用），但一个账号都没有时置灰
             b_all.configure(state="disabled" if (busy or not self.store.all()) else "normal")
+        b_redo = getattr(self, "b_redo", None)
+        if b_redo is not None:
+            b_redo.configure(state="disabled" if (busy or not self.store.all()) else "normal")
 
     def _selected(self):
         sel = self.tree.selection()
@@ -586,6 +622,150 @@ class App:
                                  daemon=True)
             t.start()
 
+    # ---------------- 重刷已完成 ----------------
+    def _redo_done(self):
+        """把当前账号里已完成的视频再上报一遍：只用来到刷新「最后学习时间」。"""
+        acc = self._selected() or self.store.current_id()
+        if not acc:
+            messagebox.showinfo(APP_NAME, "先选一个账号。")
+            return
+        if self.running:
+            messagebox.showinfo(APP_NAME, "正在跑，先点「停止」。")
+            return
+        rec = self.store.get(acc)
+        alias = (rec[0].get("alias") if rec else "") or acc
+        mode = self.mode.get()
+        how = _MODE_CN.get(mode, mode)
+        tip = ("模拟真人会按每节时长走一遍，43 节要好几个小时；"
+               "换成「快速补齐」则每节只报一次，几分钟就完事。")
+        if not messagebox.askyesno(
+                "重刷已完成",
+                "把「%s」里已完成的视频按「%s」重新上报一遍？\n\n"
+                "· 完成度不会变，一直是 100%%\n"
+                "· 只刷新“最后学习时间”，让记录看起来是分散学的\n"
+                "· %s\n\n确定开始吗？" % (alias, how, tip)):
+            return
+        self.stop_evt.clear()
+        self.running = True
+        self._sync_buttons()
+        self._append("开始重刷已完成：%s（方式=%s）" % (alias, how))
+        if self.v_silent.get():
+            self.root.iconify()
+        threading.Thread(target=self._redo_worker, args=(acc, alias, mode),
+                         daemon=True).start()
+
+    def _redo_worker(self, acc_id, alias, mode):
+        q = self.q
+        ok = 0
+        try:
+            q.put(("acct_status", acc_id, "读取…", None))
+            cl = self.client.course_list(account_ref=acc_id, limit=200) or {}
+            done = []
+            for c in cl.get("data") or []:
+                cid = _int(c.get("course_id"))
+                if not cid:
+                    continue
+                d = self.client.course_tasks(cid, account_ref=acc_id) or {}
+                for t in d.get("tasks") or []:
+                    ln = _int(t.get("lengths"))
+                    st = _int(t.get("studytime"))
+                    if ln > 0 and st >= ln:
+                        done.append(t)
+            if not done:
+                q.put(("msg", "INFO", "[%s] 没有已完成的视频可重刷" % alias, acc_id))
+                q.put(("acct_done", acc_id, 0, "无可重刷"))
+                return
+            q.put(("msg", "INFO", "[%s] 重刷 %d 节已完成视频（方式=%s）"
+                   % (alias, len(done), _MODE_CN.get(mode, mode)), acc_id))
+            self._redo_items_worker(done, acc_id, alias, mode)
+        except core.AuthExpired as e:
+            q.put(("acct_done", acc_id, ok, "登录失效：%s" % str(e)[:40]))
+        except core.WJError as e:
+            q.put(("acct_done", acc_id, ok, "失败：%s: %s"
+                   % (type(e).__name__, str(e)[:36])))
+        except Exception as e:                                      # noqa: BLE001
+            q.put(("acct_done", acc_id, ok, "失败：%s: %s"
+                   % (type(e).__name__, str(e)[:36])))
+
+    def redo_items(self, items, label, mode):
+        """对指定的一批节重刷（任务页「重刷勾选」用）。返回是否真的开始了。"""
+        if self.running:
+            messagebox.showinfo(APP_NAME, "正在跑，先点「停止」。")
+            return False
+        acc = self.store.current_id()
+        if not acc:
+            messagebox.showinfo(APP_NAME, "先添加并选中一个账号。")
+            return False
+        if not items:
+            messagebox.showinfo(APP_NAME, "没有可重刷的节。")
+            return False
+        how = _MODE_CN.get(mode, mode)
+        secs = sum(int(t.get("lengths") or 0) for t in items)
+        est = ("模拟真人会按每节时长走一遍，合计约 %.1f 小时；"
+               "换「快速补齐」则每节只报一次。" % (secs / 3600.0)) if secs else ""
+        if not messagebox.askyesno(
+                "重刷 %s" % label,
+                "把 %s 重新上报一遍？\n\n"
+                "· 完成度不变，一直是 100%%\n"
+                "· 只刷新“最后学习时间”\n"
+                "· 方式=%s\n"
+                "· %s\n\n确定开始吗？" % (label, how, est)):
+            return False
+        self.stop_evt.clear()
+        self.running = True
+        self._sync_buttons()
+        self._append("开始重刷：%s（方式=%s）" % (label, how))
+        if self.v_silent.get():
+            self.root.iconify()
+        threading.Thread(target=self._redo_items_worker,
+                         args=(items, acc, label, mode), daemon=True).start()
+        return True
+
+    def _redo_items_worker(self, items, acc_id, label, mode):
+        q = self.q
+        ok = 0
+        try:
+            for i, t in enumerate(items, 1):
+                if self.stop_evt.is_set():
+                    break
+                q.put(("acct_status", acc_id, "重刷 %d/%d·%s"
+                       % (i, len(items), (t.get("title") or "")[:10]), None))
+                self._redrive_one(t, mode, acc_id)
+                ok += 1
+            q.put(("acct_done", acc_id, ok,
+                   "重刷完成" if not self.stop_evt.is_set() else "已停止"))
+        except core.AuthExpired as e:
+            q.put(("acct_done", acc_id, ok, "登录失效：%s" % str(e)[:40]))
+        except core.WJError as e:
+            q.put(("acct_done", acc_id, ok, "失败：%s: %s"
+                   % (type(e).__name__, str(e)[:36])))
+        except Exception as e:                                      # noqa: BLE001
+            q.put(("acct_done", acc_id, ok, "失败：%s: %s"
+                   % (type(e).__name__, str(e)[:36])))
+
+    def _redrive_one(self, t, mode, acc_id):
+        """重刷一节：始终上报“已完成”的时长。模拟真人按时长铺开多次上报，
+        其它方式只报一次；服务端保存的是较大值，完成度不会掉。"""
+        cid = _int(t.get("course_id"))
+        avid = str(t.get("avid") or "")
+        total = _int(t.get("lengths")) or 0
+        title = (t.get("title") or "")[:12]
+        if total <= 0 or not avid:
+            return
+        if mode != "real":
+            self.client.video_record(cid, avid, total, account_ref=acc_id)
+            return
+        step = float(getattr(core, "REAL_STEP", 10) or 10)
+        waited = 0.0
+        while waited < total and not self.stop_evt.is_set():
+            self.client.video_record(cid, avid, total, account_ref=acc_id)
+            self.q.put(("tip", "重刷中：%s · 保持 100%%（还剩 %d 分钟）"
+                        % (title, int((total - waited) / 60)), acc_id))
+            pause = min(step, total - waited)
+            if self.stop_evt.wait(pause):
+                break
+            waited += pause
+
     def _row_set(self, acc_id, col, text):
         """改账号表某一列（主线程调用）。"""
         try:
@@ -654,10 +834,67 @@ class App:
                 for t in d.get("tasks") or []:
                     if _int(t.get("lengths")) > 0 and _int(t.get("studytime")) < _int(t.get("lengths")):
                         todo.append(t)
-            if mode == "trial":
+            plan = {}
+            try:
+                plan = self.store.get_plan(acc_id) or {}
+            except Exception:                                       # noqa: BLE001
+                plan = {}
+            planned = plan.get("tasks") or []
+
+            # ── 每个账号独立决定「方式」──
+            # 有已保存的配置（计划）→ 按配置里保存的方式跑；
+            # 没有配置 → 默认按「模拟真人」跑（最不容易被看出是脚本）。
+            # 例外：界面上明确选了「试跑 1 节」时，仍按试跑只取 1 节，方便先验证账号。
+            plan_mode = plan.get("mode")
+            if planned and plan_mode in _MODE_CN:
+                use_mode = plan_mode
+            elif not planned:
+                use_mode = "trial" if mode == "trial" else "real"
+            else:
+                use_mode = "real"
+
+            q.put(("msg", "INFO", "[%s] %d 门课，未完成 %d 节，%s"
+                   % (alias, len(courses), len(todo),
+                      ("已保存计划 %d 项（方式=%s）" % (len(planned), _MODE_CN[use_mode]))
+                      if planned else "没有保存的配置 → 按「%s」执行" % _MODE_CN[use_mode]),
+                   acc_id))
+
+            if use_mode == "trial":
+                # 试跑：每账号只挑 1 节，用来验证登录/接口/节奏
                 todo = todo[:1]
-            q.put(("msg", "INFO", "[%s] %d 门课，待补 %d 节"
-                   % (alias, len(courses), len(todo)), acc_id))
+                if todo:
+                    q.put(("msg", "INFO",
+                           "[%s] 试跑模式：只刷 1 节（要按计划刷，请在任务页保存计划后"
+                           "再点「全部账号同时刷」）" % alias, acc_id))
+            elif planned:
+                # 有保存的计划：只跑计划内的条目，且只跑还没完成的
+                def _key(x):
+                    """(course_id, avid) 归一成字符串对。
+
+                    真实站点的 avid 是 32 位十六进制串（如 50d95339d0e571f0b…），
+                    不是数字，所以这里只能当字符串比，不能 int()。
+                    """
+                    cid = x.get("course_id")
+                    avid = x.get("avid")
+                    if cid in (None, "") or avid in (None, ""):
+                        return None
+                    return (str(cid).strip(), str(avid).strip())
+
+                want = set()
+                for t in planned:
+                    k = _key(t)
+                    if k:
+                        want.add(k)
+                hit = [t for t in todo if _key(t) in want]
+                if not hit:
+                    q.put(("msg", "INFO", "[%s] 已保存的计划（%d 项）全部完成，没有要补的"
+                           % (alias, len(planned)), acc_id))
+                    q.put(("acct_done", acc_id, 0, "计划已完成"))
+                    return
+                q.put(("msg", "INFO", "[%s] 按已保存计划执行：%d 项（其中 %d 项未完成）"
+                       % (alias, len(planned), len(hit)), acc_id))
+                todo = hit
+
             if not todo:
                 q.put(("acct_done", acc_id, 0, "已全部完成"))
                 return
@@ -666,13 +903,14 @@ class App:
                     break
                 q.put(("acct_status", acc_id, "刷课 %d/%d·%s" % (i, len(todo),
                        (t.get("title") or "")[:10]), None))
-                self._fill_one(t, mode, acc_id)
+                self._fill_one(t, use_mode, acc_id)
                 ok += 1
             q.put(("acct_done", acc_id, ok, "完成" if not self.stop_evt.is_set() else "已停止"))
         except core.AuthExpired as e:
             q.put(("acct_done", acc_id, ok, "登录失效：%s" % str(e)[:40]))
         except Exception as e:                                      # noqa: BLE001
-            q.put(("acct_done", acc_id, ok, "失败：%s" % str(e)[:40]))
+            q.put(("acct_done", acc_id, ok, "失败：%s: %s"
+                   % (type(e).__name__, str(e)[:36])))
 
     def _stop(self):
         if self.running:
